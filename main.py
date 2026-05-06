@@ -256,7 +256,7 @@ def main():
     download_html(paper_id)
 
     choice = Prompt.ask(
-        "\nSend to Kobo?",
+        "Send to Kobo?",
         choices=["scp", "usb", "n"],
         default="n",
     )
