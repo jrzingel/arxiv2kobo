@@ -1,10 +1,8 @@
-import sys
 import re
 import subprocess
 import urllib.request
 import urllib.parse
 import os
-import tarfile
 import time
 import shutil
 
@@ -20,26 +18,13 @@ KOBO_BOOKS_DIR = "/mnt/onboard/papers"
 KOBO_USB_MOUNT = "/Volumes/KOBOeReader"  # macOS USB mount point
 
 
+########## Download paper ##########
+
 def extract_paper_id(url: str) -> str:
     match = re.search(r"arxiv\.org/(?:abs|src|pdf)/([^\s/?#]+)", url)
     if not match:
         raise ValueError(f"Could not extract paper ID from URL: {url}")
     return match.group(1)
-
-
-def download_source(paper_id: str) -> None:
-    os.makedirs("output", exist_ok=True)
-    url = f"https://arxiv.org/src/{paper_id}"
-    filename = f"output/{paper_id}.tar.gz"
-    print(f"Downloading {url} -> {filename}")
-    #    urllib.request.urlretrieve(url, filename)  # for testing skip this
-
-    extract_dir = f"output/{paper_id}"
-    os.makedirs(extract_dir, exist_ok=True)
-    print(f"Extracting -> {extract_dir}/")
-    with tarfile.open(filename) as tar:
-        tar.extractall(extract_dir)
-    print("Done.")
 
 
 HEADERS = {
@@ -144,6 +129,24 @@ def download_html(paper_id: str) -> None:
     console.print(f"[green]Saved[/green] {html_dest}")
 
 
+########## Send to kobo ##########
+
+
+def get_paper_title(paper_id: str) -> str:
+    """Parse the <title> from the paper's downloaded HTML and sanitise it for filesystem use.
+
+    Falls back to the paper_id if the HTML is missing or has no usable title.
+    """
+    index = f"papers/{paper_id}/index.html"
+    if not os.path.exists(index):
+        return paper_id
+    with open(index, encoding="utf-8") as f:
+        soup = BeautifulSoup(f, "html.parser")
+    title_tag = soup.find("title")
+    title = title_tag.get_text(strip=True) if title_tag else paper_id
+    return re.sub(r'[<>:"/\\|?*]', "", title).strip() or paper_id
+
+
 def prepare_for_kobo(paper_id: str):
     """Stage a Kobo-friendly layout in kobo/ then SCP it to the device."""
     paper_dir = f"papers/{paper_id}"
@@ -155,17 +158,14 @@ def prepare_for_kobo(paper_id: str):
     kobo_assets_dir = f"kobo/assets/{paper_id}"
     os.makedirs(kobo_assets_dir, exist_ok=True)
 
+    safe_title = get_paper_title(paper_id)
+
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), TimeElapsedColumn(), console=console) as spinner:
         task = spinner.add_task("Preparing Kobo layout...")
 
         # Read and rewrite the HTML so asset paths point to assets/<paper_id>/
         with open(f"{paper_dir}/index.html", encoding="utf-8") as f:
             soup = BeautifulSoup(f, "html.parser")
-
-        title_tag = soup.find("title")
-        title = title_tag.get_text(strip=True) if title_tag else paper_id
-        # Sanitise for use as a filename
-        safe_title = re.sub(r'[<>:"/\\|?*]', "", title).strip() or paper_id
 
         for link in soup.find_all("link", rel="stylesheet"):
             href = link.get("href", "")
@@ -245,25 +245,79 @@ def send_via_usb(paper_id: str) -> bool:
     return True
 
 
-def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <arxiv-url>")
-        sys.exit(1)
+########## From kobo to computer ##########
 
-    paper_id = extract_paper_id(sys.argv[1])
+def extract_kobo_notes(paper_id: str) -> None:
+    """Extract annotations/notes made on the Kobo for this paper."""
+    raise NotImplementedError("extract_kobo_notes is not yet implemented")
+
+
+
+
+
+######## MENUS ##########
+
+def pick_paper(action: str) -> str | None:
+    """Common method to choose a download paper name"""
+    papers = sorted(d for d in os.listdir("papers") if os.path.isdir(f"papers/{d}"))
+    if len(papers) == 0:
+        console.print("[yellow]No papers downloaded yet.[/yellow]")
+        return None
+    console.print(f"\nDownloaded papers:")
+    for i, p in enumerate(papers, 1):
+        console.print(f"  [cyan]{i}[/cyan]. {get_paper_title(p)}")
+    choice = Prompt.ask(f"Which paper to {action}?", choices=[str(i) for i in range(1, len(papers) + 1)])
+    return papers[int(choice) - 1]
+
+
+def menu_download() -> None:
+    """Menu to prepare to download a paper"""
+    raw = Prompt.ask("arXiv URL or paper ID").strip()
+    paper_id = extract_paper_id(raw) if "arxiv.org" in raw else raw
+    if os.path.isdir(f"papers/{paper_id}"):
+        console.print(f"[yellow]Already downloaded:[/yellow] {paper_id}")
+        return
     console.print(f"Paper ID: [bold cyan]{paper_id}[/bold cyan]")
-#    download_source(paper_id)
     download_html(paper_id)
 
-    choice = Prompt.ask(
-        "Send to Kobo?",
-        choices=["scp", "usb", "n"],
-        default="n",
-    )
-    if choice == "scp":
+
+def menu_send() -> None:
+    """Menu to send a paper to kobo"""
+    paper_id = pick_paper("send")
+    if not paper_id:
+        return
+    transport = Prompt.ask("Transport", choices=["scp", "usb"], default="scp")
+    if transport == "scp":
         send_via_scp(paper_id)
-    elif choice == "usb":
+    else:
         send_via_usb(paper_id)
+
+
+def menu_extract_notes() -> None:
+    paper_id = pick_paper("extract notes for")
+    if not paper_id:
+        return
+    try:
+        extract_kobo_notes(paper_id)
+    except NotImplementedError as e:
+        console.print(f"[yellow]{e}[/yellow]")
+
+
+def main():
+    actions = {
+        "1": ("Download a paper", menu_download),
+        "2": ("Send a paper to Kobo", menu_send),
+        "3": ("Extract Kobo notes", menu_extract_notes),
+        "q": ("Quit", None),
+    }
+    while True:
+        console.print("\n[bold]arxiv2kobo[/bold]")
+        for key, (label, _) in actions.items():
+            console.print(f"  [cyan]{key}[/cyan]. {label}")
+        choice = Prompt.ask("Choose", choices=list(actions.keys()), default="1")
+        if choice == "q":
+            return
+        actions[choice][1]()
 
 
 if __name__ == "__main__":
